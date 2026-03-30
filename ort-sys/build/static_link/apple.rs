@@ -5,32 +5,58 @@ use crate::{
 	vars::{self}
 };
 
+/// Emit `cargo:rerun-if-changed` for the active clang binary so that Cargo re-runs this
+/// build script when the CLT or Xcode toolchain is updated (e.g. clang 17 → 21).
+/// Also tracks `DEVELOPER_DIR` which overrides the active toolchain.
+fn rerun_if_toolchain_changes() {
+	println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+	if let Ok(output) = Command::new("xcrun").args(["--find", "clang"]).output()
+		&& output.status.success()
+	{
+		let clang_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+		if !clang_path.is_empty() {
+			println!("cargo:rerun-if-changed={clang_path}");
+		}
+	}
+}
+
 pub fn macos_rtlib_search_dir() -> Option<String> {
-	let output = Command::new(vars::get("CC").unwrap_or_else(|| "clang".to_string()))
+	rerun_if_toolchain_changes();
+
+	let cc = vars::get("CC").unwrap_or_else(|| "clang".to_string());
+	let output = Command::new(&cc)
 		.arg("--print-search-dirs")
 		.output()
 		.ok()?;
 	if !output.status.success() {
-		log::warning!("couldn't determine macOS rtlib dir: failed to run `$CC --print-search-dirs` (exit code {:?})", output.status.code());
+		log::warning!("couldn't determine macOS rtlib dir: failed to run `{cc} --print-search-dirs` (exit code {:?})", output.status.code());
 		return None;
 	}
 
 	let stdout = String::from_utf8_lossy(&output.stdout);
 	for line in stdout.lines() {
 		if line.contains("libraries: =") {
-			let path = line.split('=').nth(1)?;
+			let (_, path) = line.split_once('=')?;
 			if !path.is_empty() {
-				return Some(format!("{path}/lib/darwin"));
+				let dir = format!("{path}/lib/darwin");
+				if Path::new(&dir).is_dir() {
+					log::debug!("macOS rtlib dir: {dir}");
+					return Some(dir);
+				}
+				log::warning!("macOS rtlib dir does not exist: {dir}");
+				return None;
 			}
 		}
 	}
 
-	log::warning!("couldn't determine macOS rtlib dir: invalid output");
+	log::warning!("couldn't determine macOS rtlib dir: invalid output from `{cc} --print-search-dirs`");
 
 	None
 }
 
 pub fn ios_rtlib_search_dir() -> Option<String> {
+	rerun_if_toolchain_changes();
+
 	let output = Command::new("xcrun").args(["clang", "--print-resource-dir"]).output().ok()?;
 	if !output.status.success() {
 		log::warning!("couldn't determine iOS rtlib dir: failed to run `xcrun clang --print-resource-dir` (exit code {:?})", output.status.code());
@@ -38,7 +64,13 @@ pub fn ios_rtlib_search_dir() -> Option<String> {
 	}
 
 	let resource_dir = String::from_utf8_lossy(&output.stdout).trim().to_string();
-	Some(format!("{}/lib/darwin", resource_dir))
+	let dir = format!("{resource_dir}/lib/darwin");
+	if Path::new(&dir).is_dir() {
+		log::debug!("iOS rtlib dir: {dir}");
+		return Some(dir);
+	}
+	log::warning!("iOS rtlib dir does not exist: {dir}");
+	None
 }
 
 fn search_and_link_frameworks_in_sub_dir(sub_dir: &str) -> bool {
